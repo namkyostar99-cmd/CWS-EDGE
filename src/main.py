@@ -2,15 +2,15 @@ import cv2
 import numpy as np
 import os
 import json
-import requests
-from datetime import datetime
+from datetime import datetime, timedelta
 from threading import Thread, Lock
 from flask import Flask, Response, request, jsonify, render_template_string, send_from_directory
 from ultralytics import YOLO
 import database as db  # database.py 모듈
+from network.transmitter import DataTransmitter
 
 # [설정] 중앙 서버 주소
-CENTRAL_SERVER_URL = "http://127.0.0.1:5000" # 실제 서버 IP로 변경 가능
+CENTRAL_SERVER_URL = "http://3.39.71.168:5000" # 실제 서버 IP로 변경 가능
 
 # DB 초기화
 db.init_db()
@@ -24,7 +24,8 @@ class TrafficManager:
 
         self.stream_url = stream_url
         self.roi_points = [] 
-        self.violated_ids = set()
+        self.violated_ids = {}   # [수정] set → dict {obj_id: 마지막 위반 시각}
+        self.COOLDOWN_SEC = 30   # [추가] 동일 차량 재위반 방지 쿨다운 (초)
         self.current_signal = "RED"
         self.save_folder = "resources/evidence/"
         self.fix_w, self.fix_h = 1280, 720 
@@ -42,35 +43,23 @@ class TrafficManager:
     def set_roi(self, points):
         db.save_roi_db(self.stream_url, json.dumps(points))
         self.roi_points = np.array([[int(p['px'] * 1.6), int(p['py'] * 1.6)] for p in points], dtype=np.int32)
-        self.violated_ids.clear()
+        self.violated_ids.clear()  # dict.clear()로 동일하게 동작
 
-    def send_to_central_server(self, violation_data):
-        """중앙 서버의 /api/sync/violations 엔드포인트로 데이터 전송"""
-        try:
-            payload = [{
-                "title": "신호위반 감지",
-                "plate_number": f"ID-{violation_data['obj_id']}",
-                "timestamp": violation_data['time_full'],
-                "location": "Pyeongtaek Main St.",
-                "evidence_url": violation_data['fname']
-            }]
-            resp = requests.post(f"{CENTRAL_SERVER_URL}/api/sync/violations", json=payload, timeout=3)
-            if resp.status_code == 200:
-                print(f"✅ 중앙 서버 동기화 성공: {violation_data['fname']}")
-        except Exception as e:
-            print(f"❌ 중앙 서버 통신 실패: {e}")
+    def is_already_violated(self, tid):
+        """쿨다운 내 재위반 여부 확인"""
+        if tid not in self.violated_ids:
+            return False
+        return datetime.now() - self.violated_ids[tid] < timedelta(seconds=self.COOLDOWN_SEC)
 
     def draw_and_analyze(self, frame):
         frame = cv2.resize(frame, (self.fix_w, self.fix_h))
         results = self.model.track(frame, imgsz=640, conf=0.22, persist=True, verbose=False)
         
-        current_ids = []
         if results[0].boxes.id is not None:
             boxes = results[0].boxes.xyxy.cpu().numpy().astype(int)
             ids = results[0].boxes.id.cpu().numpy().astype(int)
             clss = results[0].boxes.cls.cpu().numpy().astype(int)
             names = self.model.names
-            current_ids = [int(i) for i in ids.tolist()]
 
             # 신호등 상태 파악
             for box, cls in zip(boxes, clss):
@@ -84,8 +73,10 @@ class TrafficManager:
                     is_inside = cv2.pointPolygonTest(self.roi_points, (float(cx), float(cy)), False) >= 0 if len(self.roi_points) >= 3 else False
                     
                     safe_tid = int(tid)
-                    if self.current_signal == "RED" and is_inside and safe_tid not in self.violated_ids:
-                        self.violated_ids.add(safe_tid)
+                    # [수정] set 조회 → 쿨다운 기반 메서드로 교체
+                    if self.current_signal == "RED" and is_inside and not self.is_already_violated(safe_tid):
+                        # [수정] 위반 시각을 dict에 기록
+                        self.violated_ids[safe_tid] = datetime.now()
                         now = datetime.now()
                         fname = f"v_{safe_tid}_{now.strftime('%H%M%S')}.jpg"
                         
@@ -97,23 +88,20 @@ class TrafficManager:
                         # 2. 로컬 DB 저장
                         db_id = db.add_violation_db(safe_tid, fname, self.stream_url)
 
-                        # 3. 중앙 서버 전송 (별도 스레드)
-                        v_info = {
-                            "obj_id": safe_tid,
-                            "time_full": now.strftime('%Y-%m-%d %H:%M:%S'),
-                            "fname": fname
-                        }
-                        Thread(target=self.send_to_central_server, args=(v_info,), daemon=True).start()
+                        # 3. [수정] DataTransmitter를 통해 중앙 서버 전송
+                        v_ts = now.strftime('%Y-%m-%d %H:%M:%S')
+                        Thread(target=transmitter.send_violation, args=(safe_tid, v_ts, fname), daemon=True).start()
 
                         # 4. 엣지 UI 로그 업데이트
                         self.latest_logs.insert(0, {"db_id": int(db_id), "time": now.strftime('%H:%M:%S'), "obj_id": safe_tid, "fname": fname})
                         if len(self.latest_logs) > 10: self.latest_logs.pop()
 
-                    color = (0, 0, 255) if safe_tid in self.violated_ids else (0, 255, 0)
+                    # [수정] violated_ids가 dict이므로 in 연산자로 동일하게 색상 판단
+                    color = (0, 0, 255) if self.is_already_violated(safe_tid) else (0, 255, 0)
                     cv2.rectangle(frame, (box[0], box[1]), (box[2], box[3]), color, 2)
                     cv2.putText(frame, f"ID:{safe_tid}", (box[0], box[1]-5), 0, 0.5, color, 2)
 
-        self.violated_ids = {tid for tid in self.violated_ids if tid in current_ids}
+        # [수정] 매 프레임 violated_ids 강제 정리 로직 제거 (쿨다운으로 대체)
         if len(self.roi_points) >= 3:
             cv2.polylines(frame, [self.roi_points], True, (0, 255, 255), 2)
         return frame
@@ -131,6 +119,7 @@ class TrafficManager:
 app = Flask(__name__)
 STREAM_URL = "http://210.99.70.120:1935/live/cctv006.stream/playlist.m3u8"
 manager = TrafficManager(STREAM_URL)
+transmitter = DataTransmitter(CENTRAL_SERVER_URL)  # [추가] 전송 모듈 인스턴스화
 output_frame = None
 lock = Lock()
 
